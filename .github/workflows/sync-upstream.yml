@@ -1,0 +1,123 @@
+```yaml
+name: Sync Upstream
+
+on:
+  # 每天 UTC 02:00 自动检查一次
+  schedule:
+    - cron: "0 2 * * *"
+
+  # 支持手动执行
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+
+    steps:
+      # ============================================================
+      # 1. Checkout 当前仓库
+      # ============================================================
+      - name: Checkout current repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      # ============================================================
+      # 2. 配置 Git
+      # ============================================================
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # ============================================================
+      # 3. 保存当前仓库自己的 Workflow 文件
+      #
+      #    这个文件不会被上游代码覆盖。
+      # ============================================================
+      - name: Backup sync workflow
+        run: |
+          mkdir -p /tmp/warden-worker-workflow-backup
+
+          cp .github/workflows/sync-upstream.yml \
+             /tmp/warden-worker-workflow-backup/sync-upstream.yml
+
+      # ============================================================
+      # 4. 添加上游仓库
+      # ============================================================
+      - name: Add upstream repository
+        run: |
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/qaz741wsd856/warden-worker.git
+
+      # ============================================================
+      # 5. 获取上游代码
+      # ============================================================
+      - name: Fetch upstream
+        run: |
+          git fetch upstream main
+
+      # ============================================================
+      # 6. 检查是否存在上游更新
+      # ============================================================
+      - name: Check upstream updates
+        id: check
+        run: |
+          LOCAL=$(git rev-parse HEAD)
+          UPSTREAM=$(git rev-parse upstream/main)
+
+          echo "Current : $LOCAL"
+          echo "Upstream: $UPSTREAM"
+
+          if [ "$LOCAL" = "$UPSTREAM" ]; then
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+            echo "No upstream updates."
+          else
+            echo "has_updates=true" >> "$GITHUB_OUTPUT"
+            echo "Upstream has updates."
+          fi
+
+      # ============================================================
+      # 7. 合并上游代码
+      #
+      #    不使用 reset / force push。
+      #    当前仓库自己的提交会被保留。
+      #
+      #    如果出现冲突，直接失败，不自动覆盖当前代码。
+      # ============================================================
+      - name: Merge upstream
+        if: steps.check.outputs.has_updates == 'true'
+        run: |
+          git merge upstream/main \
+            --no-edit \
+            --no-ff
+
+      # ============================================================
+      # 8. 恢复当前仓库自己的 Workflow
+      #
+      #    即使上游仓库也存在同名文件，也不会使用上游版本。
+      # ============================================================
+      - name: Restore sync workflow
+        if: steps.check.outputs.has_updates == 'true'
+        run: |
+          cp /tmp/warden-worker-workflow-backup/sync-upstream.yml \
+             .github/workflows/sync-upstream.yml
+
+          git add .github/workflows/sync-upstream.yml
+
+          # 如果恢复后没有变化，则不会产生额外提交
+          git diff --cached --quiet || \
+            git commit -m "chore: preserve upstream sync workflow"
+
+      # ============================================================
+      # 9. Push 合并结果
+      # ============================================================
+      - name: Push changes
+        if: steps.check.outputs.has_updates == 'true'
+        run: |
+          git push origin HEAD:${{ github.ref_name }}
+          
